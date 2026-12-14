@@ -7,7 +7,7 @@
     username + password (prompted securely) instead of a credential file, then
     sets ResetImmediately=ChangeTask on every matching account.
 
-    CSV format (first line is a header and is skipped):
+    CSV format (header row required; columns can be in any order):
         SafeName,UserName,Address
         WIN_PROD,svc_backup,srv01.corp.local
         LINUX_DEV,root,10.1.2.3
@@ -15,6 +15,10 @@
 .EXAMPLE
     .\pacli-init-cpm.ps1 -CsvPath .\accounts.csv
     (prompts for the Vault password)
+
+.EXAMPLE
+    .\pacli-init-cpm.ps1 -CsvPath .\accounts.csv -Diagnose
+    (shows why accounts are not found)
 
 .EXAMPLE
     $cred = Get-Credential PacliUser
@@ -29,7 +33,10 @@ param(
     [string]$CsvPath,
 
     # Optional: pass a credential to skip the prompt (e.g. from Get-Credential)
-    [System.Management.Automation.PSCredential]$Credential
+    [System.Management.Automation.PSCredential]$Credential,
+
+    # Print extra search details for accounts that are not found (changes nothing)
+    [switch]$Diagnose
 )
 
 # ---------- Configuration (edit these) ----------
@@ -69,6 +76,8 @@ function Invoke-Pacli {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError  = $true
     $psi.CreateNoWindow         = $true
+    # Run from the PACLI folder so it finds its DLLs / ini files
+    $psi.WorkingDirectory       = Split-Path -Parent $Pacli
 
     $proc    = [System.Diagnostics.Process]::Start($psi)
     $errTask = $proc.StandardError.ReadToEndAsync()
@@ -80,6 +89,12 @@ function Invoke-Pacli {
         Output   = $stdout
         Error    = $errTask.Result
     }
+}
+
+function Get-PacliMessage($r) {
+    $msg = (@($r.Output, $r.Error) | Where-Object { $_ -and $_.Trim() } | ForEach-Object { $_.Trim() }) -join ' | '
+    if (-not $msg) { $msg = '(PACLI printed no message)' }
+    "exit code $($r.ExitCode): $msg"
 }
 
 function Write-ResultLine {
@@ -94,6 +109,20 @@ function New-Params([string]$Safe) {
     $p = [ordered]@{ VAULT = $Vault; USER = $VaultUser }
     if ($Safe) { $p['SAFE'] = $Safe }
     $p
+}
+
+function ConvertTo-NameList([string]$Text) {
+    @($Text -split "`r?`n" | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ })
+}
+
+function Find-ByCategory([string]$Safe, [string]$Category, [string]$Value) {
+    $q = New-Params $Safe
+    $q['FOLDER']         = $Folder
+    $q['FILEPATTERN']    = '*'
+    $q['CATEGORYIDLIST'] = $Category
+    $q['CATEGORYVALUES'] = $Value
+    $res = Invoke-Pacli 'FINDFILES' $q -Extra 'OUTPUT(NAME)'
+    $res | Add-Member -NotePropertyName Names -NotePropertyValue @(ConvertTo-NameList $res.Output) -PassThru
 }
 
 # ---------- Input checks ----------
@@ -158,12 +187,20 @@ $loggedOn = $false
 
 Set-Content -LiteralPath $LogPath -Value 'SafeName,UserName,Address,Object,Result'
 
+# Clean up a PACLI session left running by an earlier run that didn't finish
+[void](Invoke-Pacli 'TERM')
+
 $r = Invoke-Pacli 'INIT'
-if ($r.ExitCode -ne 0) { Write-Host '[ERROR] PACLI INIT failed' -ForegroundColor Red; exit 1 }
+if ($r.ExitCode -ne 0) {
+    Write-Host "[ERROR] PACLI INIT failed (exit code $($r.ExitCode))" -ForegroundColor Red
+    if ($r.Output.Trim()) { Write-Host $r.Output.Trim() }
+    if ($r.Error.Trim())  { Write-Host $r.Error.Trim() -ForegroundColor Red }
+    exit 1
+}
 
 try {
     $r = Invoke-Pacli 'DEFINE' ([ordered]@{ VAULT = $Vault; ADDRESS = $VaultAddress })
-    if ($r.ExitCode -ne 0) { throw "DEFINE failed: $($r.Error.Trim())" }
+    if ($r.ExitCode -ne 0) { throw "DEFINE failed, $(Get-PacliMessage $r)" }
 
     # Logon with password (only turned into plain text for this one call)
     $plain = $Credential.GetNetworkCredential().Password
@@ -176,7 +213,7 @@ try {
         $plain = $null
         if ($logonParams) { $logonParams['PASSWORD'] = $null }
     }
-    if ($r.ExitCode -ne 0) { throw "Logon failed: $($r.Error.Trim())" }
+    if ($r.ExitCode -ne 0) { throw "Logon failed as user '$VaultUser' to $VaultAddress, $(Get-PacliMessage $r)" }
     $loggedOn = $true
 
     foreach ($row in $rows) {
@@ -196,20 +233,35 @@ try {
         }
 
         try {
-            $p = New-Params $safe
-            $p['FOLDER']             = $Folder
-            $p['FILEPATTERN']        = '*'
-            $p['CATEGORYIDLIST']     = 'UserName,Address'
-            $p['CATEGORYVALUES']     = "$acctUsr,$acctAdr"
-            $p['CATEGORYLISTACTION'] = 'AND'
-            $r = Invoke-Pacli 'FINDFILES' $p -Extra 'OUTPUT(NAME)'
+            # Search on ONE category at a time (no CATEGORYLISTACTION needed),
+            # then keep only the objects that match BOTH username and address.
+            $byUser = Find-ByCategory $safe 'UserName' $acctUsr
+            $byAddr = if ($byUser.ExitCode -eq 0) { Find-ByCategory $safe 'Address' $acctAdr } else { $byUser }
 
-            $objects = @($r.Output -split "`r?`n" |
-                         ForEach-Object { $_.Trim().Trim('"') } |
-                         Where-Object { $_ })
+            $failed = @($byUser, $byAddr) | Where-Object { $_.ExitCode -ne 0 } | Select-Object -First 1
+            if ($failed) {
+                Write-Host "[ERROR] FINDFILES failed, $(Get-PacliMessage $failed)" -ForegroundColor Red
+                Write-ResultLine $safe $acctUsr $acctAdr '' 'SearchFailed'
+                $fail++
+                continue
+            }
+
+            $objects = @($byUser.Names | Where-Object { $byAddr.Names -contains $_ })
 
             if ($objects.Count -eq 0) {
                 Write-Host '[WARN] No matching account found' -ForegroundColor Yellow
+                if ($Diagnose) {
+                    Write-Host "  [DIAG] Values searched: UserName=[$acctUsr] Address=[$acctAdr]" -ForegroundColor DarkGray
+                    Write-Host "  [DIAG] Match on UserName only: $($byUser.Names.Count) $($byUser.Names -join ', ')" -ForegroundColor DarkGray
+                    Write-Host "  [DIAG] Match on Address only:  $($byAddr.Names.Count) $($byAddr.Names -join ', ')" -ForegroundColor DarkGray
+
+                    $d = New-Params $safe
+                    $d['FOLDER'] = $Folder; $d['FILEPATTERN'] = '*'
+                    $all = Invoke-Pacli 'FINDFILES' $d -Extra 'OUTPUT(NAME)'
+                    $allNames = @(ConvertTo-NameList $all.Output)
+                    Write-Host "  [DIAG] Objects in folder '$Folder' without filter: $($allNames.Count) (exit $($all.ExitCode))" -ForegroundColor DarkGray
+                    $allNames | Select-Object -First 10 | ForEach-Object { Write-Host "         $_" -ForegroundColor DarkGray }
+                }
                 Write-ResultLine $safe $acctUsr $acctAdr '' 'NotFound'
                 $notFound++
                 continue
