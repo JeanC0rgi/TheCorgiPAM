@@ -3,29 +3,26 @@
     PACLI - Trigger an immediate CPM password change for accounts listed in a CSV.
 
 .DESCRIPTION
-    PowerShell version of pacli-init-cpm (batch). Logs on to the Vault with a
-    username + password (prompted securely) instead of a credential file, then
-    sets ResetImmediately=ChangeTask on every matching account.
+    Logs on to the Vault with a username + password (prompted securely), then
+    sets ResetImmediately=ChangeTask on every account listed in the CSV.
+    Accounts are given by their object (file) name, so no search is needed.
 
-    CSV format (header row required; columns can be in any order):
-        SafeName,UserName,Address
-        WIN_PROD,svc_backup,srv01.corp.local
-        LINUX_DEV,root,10.1.2.3
+    CSV format (header row required, columns in any order, other columns ignored):
+        Safe,Nom
+        WIN_PROD,WinDomain-srv01.corp.local-svc_backup
+        LINUX_DEV,UnixSSH-10.1.2.3-root
+    Comma or semicolon separated (detected automatically).
 
 .EXAMPLE
     .\pacli-init-cpm.ps1 -CsvPath .\accounts.csv
     (prompts for the Vault password)
 
 .EXAMPLE
-    .\pacli-init-cpm.ps1 -CsvPath .\accounts.csv -Diagnose
-    (shows why accounts are not found)
-
-.EXAMPLE
     $cred = Get-Credential PacliUser
     .\pacli-init-cpm.ps1 -CsvPath .\accounts.csv -Credential $cred
 
 .NOTES
-    Exit codes: 0 = all requested, 1 = at least one failure, 2 = some accounts not found.
+    Exit codes: 0 = all requested, 1 = at least one failure.
 #>
 [CmdletBinding()]
 param(
@@ -33,10 +30,7 @@ param(
     [string]$CsvPath,
 
     # Optional: pass a credential to skip the prompt (e.g. from Get-Credential)
-    [System.Management.Automation.PSCredential]$Credential,
-
-    # Print extra search details for accounts that are not found (changes nothing)
-    [switch]$Diagnose
+    [System.Management.Automation.PSCredential]$Credential
 )
 
 # ---------- Configuration (edit these) ----------
@@ -45,7 +39,9 @@ $Vault        = 'MyVault'
 $VaultAddress = '10.0.0.10'
 $VaultUser    = 'PacliUser'
 $Folder       = 'Root'
-$Delimiter    = ','
+# CSV header names (case-insensitive); the first one found is used
+$SafeColumns  = @('Safe', 'SafeName', 'Coffre')
+$NameColumns  = @('Nom', 'Name', 'ObjectName', 'FileName')
 # ------------------------------------------------
 
 Set-StrictMode -Version Latest
@@ -98,9 +94,9 @@ function Get-PacliMessage($r) {
 }
 
 function Write-ResultLine {
-    param([string]$Safe, [string]$User, [string]$Address, [string]$Object, [string]$Result)
-    $fields = foreach ($f in @($Safe, $User, $Address, $Object, $Result)) {
-        if ($f -match '[",]') { '"' + ($f -replace '"', '""') + '"' } else { $f }
+    param([string]$Safe, [string]$Object, [string]$Result, [string]$Message = '')
+    $fields = foreach ($f in @($Safe, $Object, $Result, $Message)) {
+        if ($f -match '[",;\r\n]') { '"' + ($f -replace '"', '""' -replace '\r?\n', ' ') + '"' } else { $f }
     }
     Add-Content -LiteralPath $LogPath -Value ($fields -join ',')
 }
@@ -109,20 +105,6 @@ function New-Params([string]$Safe) {
     $p = [ordered]@{ VAULT = $Vault; USER = $VaultUser }
     if ($Safe) { $p['SAFE'] = $Safe }
     $p
-}
-
-function ConvertTo-NameList([string]$Text) {
-    @($Text -split "`r?`n" | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ })
-}
-
-function Find-ByCategory([string]$Safe, [string]$Category, [string]$Value) {
-    $q = New-Params $Safe
-    $q['FOLDER']         = $Folder
-    $q['FILEPATTERN']    = '*'
-    $q['CATEGORYIDLIST'] = $Category
-    $q['CATEGORYVALUES'] = $Value
-    $res = Invoke-Pacli 'FINDFILES' $q -Extra 'OUTPUT(NAME)'
-    $res | Add-Member -NotePropertyName Names -NotePropertyValue @(ConvertTo-NameList $res.Output) -PassThru
 }
 
 # ---------- Input checks ----------
@@ -138,8 +120,10 @@ if (-not (Test-Path -LiteralPath $Pacli -PathType Leaf)) {
 $CsvFull = (Resolve-Path -LiteralPath $CsvPath).Path
 $LogPath = Join-Path (Split-Path $CsvFull -Parent) (([IO.Path]::GetFileNameWithoutExtension($CsvFull)) + '_results.csv')
 
-# Read rows by column NAME from the header, so the column order doesn't matter.
-# Accepted header names (case-insensitive): Safe / SafeName, UserName / User, Address
+# Detect separator from the header line (Excel in French saves with ';')
+$headerLine = Get-Content -LiteralPath $CsvFull -TotalCount 1
+$Delimiter  = if ($headerLine -match ';' -and $headerLine -notmatch ',') { ';' } else { ',' }
+
 $rawRows = @(Import-Csv -LiteralPath $CsvFull -Delimiter $Delimiter)
 if ($rawRows.Count -eq 0) { Write-Host '[ERROR] CSV has no data rows' -ForegroundColor Red; exit 1 }
 
@@ -151,27 +135,18 @@ function Find-Column([string[]]$Names) {
     }
     $null
 }
-$colSafe    = Find-Column @('Safe', 'SafeName', 'Safe Name')
-$colUser    = Find-Column @('UserName', 'User', 'User Name')
-$colAddress = Find-Column @('Address')
-
-$missing = @()
-if (-not $colSafe)    { $missing += 'Safe' }
-if (-not $colUser)    { $missing += 'Username' }
-if (-not $colAddress) { $missing += 'Address' }
-if ($missing) {
-    Write-Host "[ERROR] CSV is missing column(s): $($missing -join ', '). Found: $($headers -join ', ')" -ForegroundColor Red
+$colSafe = Find-Column $SafeColumns
+$colName = Find-Column $NameColumns
+if (-not $colSafe -or -not $colName) {
+    Write-Host "[ERROR] CSV needs a Safe column and a Nom column. Found: $($headers -join ', ')" -ForegroundColor Red
     exit 1
 }
 
-$rows = foreach ($r in $rawRows) {
-    [pscustomobject]@{
-        SafeName = [string]$r.$colSafe
-        UserName = [string]$r.$colUser
-        Address  = [string]$r.$colAddress
-    }
-}
-$rows = @($rows | Where-Object { $_.SafeName.Trim() -or $_.UserName.Trim() -or $_.Address.Trim() })
+$rows = @(foreach ($r in $rawRows) {
+    $safe = ([string]$r.$colSafe).Trim()
+    $name = ([string]$r.$colName).Trim()
+    if ($safe -or $name) { [pscustomobject]@{ Safe = $safe; Name = $name } }
+})
 
 # ---------- Password ----------
 if (-not $Credential) {
@@ -181,20 +156,18 @@ if (-not $Credential) {
 $VaultUser = $Credential.UserName.TrimStart('\')
 
 # ---------- Run ----------
-$ok = 0; $fail = 0; $notFound = 0
+$ok = 0; $fail = 0
 $rc = 0
 $loggedOn = $false
 
-Set-Content -LiteralPath $LogPath -Value 'SafeName,UserName,Address,Object,Result'
+Set-Content -LiteralPath $LogPath -Value 'Safe,Nom,Result,Message'
 
 # Clean up a PACLI session left running by an earlier run that didn't finish
 [void](Invoke-Pacli 'TERM')
 
 $r = Invoke-Pacli 'INIT'
 if ($r.ExitCode -ne 0) {
-    Write-Host "[ERROR] PACLI INIT failed (exit code $($r.ExitCode))" -ForegroundColor Red
-    if ($r.Output.Trim()) { Write-Host $r.Output.Trim() }
-    if ($r.Error.Trim())  { Write-Host $r.Error.Trim() -ForegroundColor Red }
+    Write-Host "[ERROR] PACLI INIT failed, $(Get-PacliMessage $r)" -ForegroundColor Red
     exit 1
 }
 
@@ -203,71 +176,54 @@ try {
     if ($r.ExitCode -ne 0) { throw "DEFINE failed, $(Get-PacliMessage $r)" }
 
     # Logon with password (only turned into plain text for this one call)
-    $plain = $Credential.GetNetworkCredential().Password
+    $logonParams = New-Params
     try {
-        $logonParams = New-Params
-        $logonParams['PASSWORD'] = $plain
+        $logonParams['PASSWORD'] = $Credential.GetNetworkCredential().Password
         $r = Invoke-Pacli 'LOGON' $logonParams
     }
     finally {
-        $plain = $null
-        if ($logonParams) { $logonParams['PASSWORD'] = $null }
+        $logonParams['PASSWORD'] = $null
     }
     if ($r.ExitCode -ne 0) { throw "Logon failed as user '$VaultUser' to $VaultAddress, $(Get-PacliMessage $r)" }
     $loggedOn = $true
 
-    foreach ($row in $rows) {
-        $safe    = ([string]$row.SafeName).Trim()
-        $acctUsr = ([string]$row.UserName).Trim()
-        $acctAdr = ([string]$row.Address).Trim()
+    # Open each safe only ONCE, then flag all its accounts
+    foreach ($group in ($rows | Group-Object Safe)) {
+        $safe = $group.Name
 
         Write-Host ''
-        Write-Host "--- $safe / $acctUsr @ $acctAdr ---"
+        Write-Host "===== Safe: $safe ($($group.Count) account(s)) =====" -ForegroundColor Cyan
+
+        if (-not $safe) {
+            foreach ($row in $group.Group) {
+                Write-Host "[ERROR] No safe given for $($row.Name)" -ForegroundColor Red
+                Write-ResultLine '' $row.Name 'NoSafe'
+                $fail++
+            }
+            continue
+        }
 
         $r = Invoke-Pacli 'OPENSAFE' (New-Params $safe)
         if ($r.ExitCode -ne 0) {
-            Write-Host "[ERROR] Cannot open safe `"$safe`"" -ForegroundColor Red
-            Write-ResultLine $safe $acctUsr $acctAdr '' 'SafeOpenFailed'
-            $fail++
+            $msg = Get-PacliMessage $r
+            Write-Host "[ERROR] Cannot open safe `"$safe`", $msg" -ForegroundColor Red
+            foreach ($row in $group.Group) {
+                Write-ResultLine $safe $row.Name 'SafeOpenFailed' $msg
+                $fail++
+            }
             continue
         }
 
         try {
-            # Search on ONE category at a time (no CATEGORYLISTACTION needed),
-            # then keep only the objects that match BOTH username and address.
-            $byUser = Find-ByCategory $safe 'UserName' $acctUsr
-            $byAddr = if ($byUser.ExitCode -eq 0) { Find-ByCategory $safe 'Address' $acctAdr } else { $byUser }
-
-            $failed = @($byUser, $byAddr) | Where-Object { $_.ExitCode -ne 0 } | Select-Object -First 1
-            if ($failed) {
-                Write-Host "[ERROR] FINDFILES failed, $(Get-PacliMessage $failed)" -ForegroundColor Red
-                Write-ResultLine $safe $acctUsr $acctAdr '' 'SearchFailed'
-                $fail++
-                continue
-            }
-
-            $objects = @($byUser.Names | Where-Object { $byAddr.Names -contains $_ })
-
-            if ($objects.Count -eq 0) {
-                Write-Host '[WARN] No matching account found' -ForegroundColor Yellow
-                if ($Diagnose) {
-                    Write-Host "  [DIAG] Values searched: UserName=[$acctUsr] Address=[$acctAdr]" -ForegroundColor DarkGray
-                    Write-Host "  [DIAG] Match on UserName only: $($byUser.Names.Count) $($byUser.Names -join ', ')" -ForegroundColor DarkGray
-                    Write-Host "  [DIAG] Match on Address only:  $($byAddr.Names.Count) $($byAddr.Names -join ', ')" -ForegroundColor DarkGray
-
-                    $d = New-Params $safe
-                    $d['FOLDER'] = $Folder; $d['FILEPATTERN'] = '*'
-                    $all = Invoke-Pacli 'FINDFILES' $d -Extra 'OUTPUT(NAME)'
-                    $allNames = @(ConvertTo-NameList $all.Output)
-                    Write-Host "  [DIAG] Objects in folder '$Folder' without filter: $($allNames.Count) (exit $($all.ExitCode))" -ForegroundColor DarkGray
-                    $allNames | Select-Object -First 10 | ForEach-Object { Write-Host "         $_" -ForegroundColor DarkGray }
+            foreach ($row in $group.Group) {
+                $obj = $row.Name
+                if (-not $obj) {
+                    Write-Host '[ERROR] Empty Nom on a row' -ForegroundColor Red
+                    Write-ResultLine $safe '' 'NoName'
+                    $fail++
+                    continue
                 }
-                Write-ResultLine $safe $acctUsr $acctAdr '' 'NotFound'
-                $notFound++
-                continue
-            }
 
-            foreach ($obj in $objects) {
                 $p = New-Params $safe
                 $p['FOLDER']   = $Folder
                 $p['FILE']     = $obj
@@ -278,13 +234,14 @@ try {
                 if ($r.ExitCode -ne 0) { $r = Invoke-Pacli 'UPDATEFILECATEGORY' $p }
 
                 if ($r.ExitCode -ne 0) {
-                    Write-Host "[ERROR] Could not flag $obj" -ForegroundColor Red
-                    Write-ResultLine $safe $acctUsr $acctAdr $obj 'FlagFailed'
+                    $msg = Get-PacliMessage $r
+                    Write-Host "[ERROR] Could not flag $obj, $msg" -ForegroundColor Red
+                    Write-ResultLine $safe $obj 'FlagFailed' $msg
                     $fail++
                 }
                 else {
                     Write-Host "[OK] Change requested for $obj" -ForegroundColor Green
-                    Write-ResultLine $safe $acctUsr $acctAdr $obj 'ChangeRequested'
+                    Write-ResultLine $safe $obj 'ChangeRequested'
                     $ok++
                 }
             }
@@ -295,10 +252,9 @@ try {
     }
 
     Write-Host ''
-    Write-Host "===== Summary: $ok requested, $fail failed, $notFound not found ====="
+    Write-Host "===== Summary: $ok requested, $fail failed ====="
     Write-Host "Results written to: $LogPath"
-    if ($fail -gt 0)         { $rc = 1 }
-    elseif ($notFound -gt 0) { $rc = 2 }
+    if ($fail -gt 0) { $rc = 1 }
 }
 catch {
     Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
