@@ -1,111 +1,230 @@
-@echo off
-setlocal EnableDelayedExpansion
-REM ============================================================
-REM  PACLI - Trigger an immediate CPM password change for accounts listed in a CSV
-REM  Usage:   pacli_change_password.bat "<path\to\accounts.csv>"
-REM  CSV format (first line is a header and is skipped):
-REM      SafeName,UserName,Address
-REM      WIN_PROD,svc_backup,srv01.corp.local
-REM      LINUX_DEV,root,10.1.2.3
-REM ============================================================
+<#
+.SYNOPSIS
+    PACLI - Trigger an immediate CPM password change for accounts listed in a CSV.
 
-REM ---------- Configuration (edit these) ----------
-set "PACLI=C:\PACLI\pacli.exe"
-set "VAULT=MyVault"
-set "VAULT_ADDRESS=10.0.0.10"
-set "VAULT_USER=PacliUser"
-REM Credential file created with CreateCredFile.exe (avoids a clear-text password)
-set "CRED_FILE=C:\PACLI\PacliUser.cred"
-set "FOLDER=Root"
-set "DELIM=,"
-REM Results log written next to the CSV
-set "LOG=%~dpn1_results.csv"
-REM ------------------------------------------------
+.DESCRIPTION
+    PowerShell version of pacli-init-cpm (batch). Logs on to the Vault with a
+    username + password (prompted securely) instead of a credential file, then
+    sets ResetImmediately=ChangeTask on every matching account.
 
-if "%~1"=="" (echo Usage: %~nx0 "accounts.csv" & exit /b 1)
-if not exist "%~1" (echo [ERROR] CSV not found: %~1 & exit /b 1)
-set "CSV=%~1"
-set "RC=0"
-set /a OK=0, FAIL=0, NOTFOUND=0
+    CSV format (first line is a header and is skipped):
+        SafeName,UserName,Address
+        WIN_PROD,svc_backup,srv01.corp.local
+        LINUX_DEV,root,10.1.2.3
 
-echo SafeName,UserName,Address,Object,Result> "%LOG%"
+.EXAMPLE
+    .\pacli-init-cpm.ps1 -CsvPath .\accounts.csv
+    (prompts for the Vault password)
 
-"%PACLI%" INIT || (echo [ERROR] PACLI INIT failed & exit /b 1)
-"%PACLI%" DEFINE VAULT="%VAULT%" ADDRESS="%VAULT_ADDRESS%" || (set "RC=1" & goto :term)
-"%PACLI%" LOGON VAULT="%VAULT%" USER="%VAULT_USER%" LOGONFILE="%CRED_FILE%" || (echo [ERROR] Logon failed & set "RC=1" & goto :term)
+.EXAMPLE
+    $cred = Get-Credential PacliUser
+    .\pacli-init-cpm.ps1 -CsvPath .\accounts.csv -Credential $cred
 
-REM ---- Process each CSV row (header skipped) ----
-for /f "usebackq skip=1 tokens=1-3 delims=%DELIM%" %%A in ("%CSV%") do (
-    call :process "%%~A" "%%~B" "%%~C"
+.NOTES
+    Exit codes: 0 = all requested, 1 = at least one failure, 2 = some accounts not found.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true, Position = 0)]
+    [string]$CsvPath,
+
+    # Optional: pass a credential to skip the prompt (e.g. from Get-Credential)
+    [System.Management.Automation.PSCredential]$Credential
 )
 
-echo.
-echo ===== Summary: !OK! requested, !FAIL! failed, !NOTFOUND! not found =====
-echo Results written to: %LOG%
-if !FAIL! GTR 0 set "RC=1"
-if !NOTFOUND! GTR 0 if "!RC!"=="0" set "RC=2"
+# ---------- Configuration (edit these) ----------
+$Pacli        = 'C:\PACLI\pacli.exe'
+$Vault        = 'MyVault'
+$VaultAddress = '10.0.0.10'
+$VaultUser    = 'PacliUser'
+$Folder       = 'Root'
+$Delimiter    = ','
+# ------------------------------------------------
 
-"%PACLI%" LOGOFF VAULT="%VAULT%" USER="%VAULT_USER%"
-:term
-"%PACLI%" TERM
-exit /b %RC%
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
 
+# ---------- Helpers ----------
+function Invoke-Pacli {
+    <#  Runs a PACLI command. Builds the command line itself so every value is
+        passed as KEY="value" exactly as PACLI expects, on any PowerShell version. #>
+    param(
+        [Parameter(Mandatory)][string]$Command,
+        [System.Collections.Specialized.OrderedDictionary]$Params,
+        [string]$Extra = ''
+    )
+    $parts = @($Command)
+    if ($Params) {
+        foreach ($key in $Params.Keys) {
+            $value = [string]$Params[$key] -replace '"', ''   # PACLI values cannot contain quotes
+            $parts += ('{0}="{1}"' -f $key, $value)
+        }
+    }
+    if ($Extra) { $parts += $Extra }
 
-REM ============================================================
-REM  :process  SafeName UserName Address
-REM ============================================================
-:process
-set "SAFE=%~1"
-set "ACCT_USER=%~2"
-set "ACCT_ADDRESS=%~3"
-REM trim stray spaces around values
-for /f "tokens=* delims= " %%x in ("%SAFE%") do set "SAFE=%%x"
-for /f "tokens=* delims= " %%x in ("%ACCT_USER%") do set "ACCT_USER=%%x"
-for /f "tokens=* delims= " %%x in ("%ACCT_ADDRESS%") do set "ACCT_ADDRESS=%%x"
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName               = $Pacli
+    $psi.Arguments              = $parts -join ' '
+    $psi.UseShellExecute        = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError  = $true
+    $psi.CreateNoWindow         = $true
 
-echo.
-echo --- %SAFE% / %ACCT_USER% @ %ACCT_ADDRESS% ---
+    $proc    = [System.Diagnostics.Process]::Start($psi)
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $stdout  = $proc.StandardOutput.ReadToEnd()
+    $proc.WaitForExit()
 
-"%PACLI%" OPENSAFE VAULT="%VAULT%" USER="%VAULT_USER%" SAFE="%SAFE%" >nul 2>&1
-if errorlevel 1 (
-    echo [ERROR] Cannot open safe "%SAFE%"
-    echo %SAFE%,%ACCT_USER%,%ACCT_ADDRESS%,,SafeOpenFailed>> "%LOG%"
-    set /a FAIL+=1
-    goto :eof
-)
+    [pscustomobject]@{
+        ExitCode = $proc.ExitCode
+        Output   = $stdout
+        Error    = $errTask.Result
+    }
+}
 
-set "FOUND=0"
-for /f "usebackq delims=" %%F in (`""%PACLI%" FINDFILES VAULT="%VAULT%" USER="%VAULT_USER%" SAFE="%SAFE%" FOLDER="%FOLDER%" FILEPATTERN="*" CATEGORYIDLIST="UserName,Address" CATEGORYVALUES="%ACCT_USER%,%ACCT_ADDRESS%" CATEGORYLISTACTION=AND OUTPUT^(NAME^)"`) do (
-    set /a FOUND+=1
-    call :flag "%%~F"
-)
+function Write-ResultLine {
+    param([string]$Safe, [string]$User, [string]$Address, [string]$Object, [string]$Result)
+    $fields = foreach ($f in @($Safe, $User, $Address, $Object, $Result)) {
+        if ($f -match '[",]') { '"' + ($f -replace '"', '""') + '"' } else { $f }
+    }
+    Add-Content -LiteralPath $LogPath -Value ($fields -join ',')
+}
 
-if "!FOUND!"=="0" (
-    echo [WARN] No matching account found
-    echo %SAFE%,%ACCT_USER%,%ACCT_ADDRESS%,,NotFound>> "%LOG%"
-    set /a NOTFOUND+=1
-)
+function New-Params([string]$Safe) {
+    $p = [ordered]@{ VAULT = $Vault; USER = $VaultUser }
+    if ($Safe) { $p['SAFE'] = $Safe }
+    $p
+}
 
-"%PACLI%" CLOSESAFE VAULT="%VAULT%" USER="%VAULT_USER%" SAFE="%SAFE%" >nul 2>&1
-goto :eof
+# ---------- Input checks ----------
+if (-not (Test-Path -LiteralPath $CsvPath -PathType Leaf)) {
+    Write-Host "[ERROR] CSV not found: $CsvPath" -ForegroundColor Red
+    exit 1
+}
+if (-not (Test-Path -LiteralPath $Pacli -PathType Leaf)) {
+    Write-Host "[ERROR] PACLI not found: $Pacli" -ForegroundColor Red
+    exit 1
+}
 
+$CsvFull = (Resolve-Path -LiteralPath $CsvPath).Path
+$LogPath = Join-Path (Split-Path $CsvFull -Parent) (([IO.Path]::GetFileNameWithoutExtension($CsvFull)) + '_results.csv')
 
-REM ============================================================
-REM  :flag  ObjectName   -> sets ResetImmediately=ChangeTask
-REM ============================================================
-:flag
-set "OBJ=%~1"
-"%PACLI%" ADDFILECATEGORY VAULT="%VAULT%" USER="%VAULT_USER%" SAFE="%SAFE%" FOLDER="%FOLDER%" FILE="%OBJ%" CATEGORY="ResetImmediately" VALUE="ChangeTask" >nul 2>&1
-if errorlevel 1 (
-    "%PACLI%" UPDATEFILECATEGORY VAULT="%VAULT%" USER="%VAULT_USER%" SAFE="%SAFE%" FOLDER="%FOLDER%" FILE="%OBJ%" CATEGORY="ResetImmediately" VALUE="ChangeTask" >nul 2>&1
-)
-if errorlevel 1 (
-    echo [ERROR] Could not flag %OBJ%
-    echo %SAFE%,%ACCT_USER%,%ACCT_ADDRESS%,%OBJ%,FlagFailed>> "%LOG%"
-    set /a FAIL+=1
-) else (
-    echo [OK] Change requested for %OBJ%
-    echo %SAFE%,%ACCT_USER%,%ACCT_ADDRESS%,%OBJ%,ChangeRequested>> "%LOG%"
-    set /a OK+=1
-)
-goto :eof
+# Read rows by position (header skipped), like the batch version
+$rows = Get-Content -LiteralPath $CsvFull | Select-Object -Skip 1 |
+        Where-Object { $_.Trim() } |
+        ConvertFrom-Csv -Header 'SafeName', 'UserName', 'Address' -Delimiter $Delimiter
+
+# ---------- Password ----------
+if (-not $Credential) {
+    $Credential = Get-Credential -UserName $VaultUser -Message "Vault password for $VaultUser on $Vault"
+    if (-not $Credential) { Write-Host '[ERROR] No credential entered' -ForegroundColor Red; exit 1 }
+}
+$VaultUser = $Credential.UserName.TrimStart('\')
+
+# ---------- Run ----------
+$ok = 0; $fail = 0; $notFound = 0
+$rc = 0
+$loggedOn = $false
+
+Set-Content -LiteralPath $LogPath -Value 'SafeName,UserName,Address,Object,Result'
+
+$r = Invoke-Pacli 'INIT'
+if ($r.ExitCode -ne 0) { Write-Host '[ERROR] PACLI INIT failed' -ForegroundColor Red; exit 1 }
+
+try {
+    $r = Invoke-Pacli 'DEFINE' ([ordered]@{ VAULT = $Vault; ADDRESS = $VaultAddress })
+    if ($r.ExitCode -ne 0) { throw "DEFINE failed: $($r.Error.Trim())" }
+
+    # Logon with password (only turned into plain text for this one call)
+    $plain = $Credential.GetNetworkCredential().Password
+    try {
+        $logonParams = New-Params
+        $logonParams['PASSWORD'] = $plain
+        $r = Invoke-Pacli 'LOGON' $logonParams
+    }
+    finally {
+        $plain = $null
+        if ($logonParams) { $logonParams['PASSWORD'] = $null }
+    }
+    if ($r.ExitCode -ne 0) { throw "Logon failed: $($r.Error.Trim())" }
+    $loggedOn = $true
+
+    foreach ($row in $rows) {
+        $safe    = ([string]$row.SafeName).Trim()
+        $acctUsr = ([string]$row.UserName).Trim()
+        $acctAdr = ([string]$row.Address).Trim()
+
+        Write-Host ''
+        Write-Host "--- $safe / $acctUsr @ $acctAdr ---"
+
+        $r = Invoke-Pacli 'OPENSAFE' (New-Params $safe)
+        if ($r.ExitCode -ne 0) {
+            Write-Host "[ERROR] Cannot open safe `"$safe`"" -ForegroundColor Red
+            Write-ResultLine $safe $acctUsr $acctAdr '' 'SafeOpenFailed'
+            $fail++
+            continue
+        }
+
+        try {
+            $p = New-Params $safe
+            $p['FOLDER']             = $Folder
+            $p['FILEPATTERN']        = '*'
+            $p['CATEGORYIDLIST']     = 'UserName,Address'
+            $p['CATEGORYVALUES']     = "$acctUsr,$acctAdr"
+            $p['CATEGORYLISTACTION'] = 'AND'
+            $r = Invoke-Pacli 'FINDFILES' $p -Extra 'OUTPUT(NAME)'
+
+            $objects = @($r.Output -split "`r?`n" |
+                         ForEach-Object { $_.Trim().Trim('"') } |
+                         Where-Object { $_ })
+
+            if ($objects.Count -eq 0) {
+                Write-Host '[WARN] No matching account found' -ForegroundColor Yellow
+                Write-ResultLine $safe $acctUsr $acctAdr '' 'NotFound'
+                $notFound++
+                continue
+            }
+
+            foreach ($obj in $objects) {
+                $p = New-Params $safe
+                $p['FOLDER']   = $Folder
+                $p['FILE']     = $obj
+                $p['CATEGORY'] = 'ResetImmediately'
+                $p['VALUE']    = 'ChangeTask'
+
+                $r = Invoke-Pacli 'ADDFILECATEGORY' $p
+                if ($r.ExitCode -ne 0) { $r = Invoke-Pacli 'UPDATEFILECATEGORY' $p }
+
+                if ($r.ExitCode -ne 0) {
+                    Write-Host "[ERROR] Could not flag $obj" -ForegroundColor Red
+                    Write-ResultLine $safe $acctUsr $acctAdr $obj 'FlagFailed'
+                    $fail++
+                }
+                else {
+                    Write-Host "[OK] Change requested for $obj" -ForegroundColor Green
+                    Write-ResultLine $safe $acctUsr $acctAdr $obj 'ChangeRequested'
+                    $ok++
+                }
+            }
+        }
+        finally {
+            [void](Invoke-Pacli 'CLOSESAFE' (New-Params $safe))
+        }
+    }
+
+    Write-Host ''
+    Write-Host "===== Summary: $ok requested, $fail failed, $notFound not found ====="
+    Write-Host "Results written to: $LogPath"
+    if ($fail -gt 0)         { $rc = 1 }
+    elseif ($notFound -gt 0) { $rc = 2 }
+}
+catch {
+    Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
+    $rc = 1
+}
+finally {
+    if ($loggedOn) { [void](Invoke-Pacli 'LOGOFF' (New-Params)) }
+    [void](Invoke-Pacli 'TERM')
+}
+
+exit $rc
