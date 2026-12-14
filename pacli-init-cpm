@@ -109,10 +109,40 @@ if (-not (Test-Path -LiteralPath $Pacli -PathType Leaf)) {
 $CsvFull = (Resolve-Path -LiteralPath $CsvPath).Path
 $LogPath = Join-Path (Split-Path $CsvFull -Parent) (([IO.Path]::GetFileNameWithoutExtension($CsvFull)) + '_results.csv')
 
-# Read rows by position (header skipped), like the batch version
-$rows = Get-Content -LiteralPath $CsvFull | Select-Object -Skip 1 |
-        Where-Object { $_.Trim() } |
-        ConvertFrom-Csv -Header 'SafeName', 'UserName', 'Address' -Delimiter $Delimiter
+# Read rows by column NAME from the header, so the column order doesn't matter.
+# Accepted header names (case-insensitive): Safe / SafeName, UserName / User, Address
+$rawRows = @(Import-Csv -LiteralPath $CsvFull -Delimiter $Delimiter)
+if ($rawRows.Count -eq 0) { Write-Host '[ERROR] CSV has no data rows' -ForegroundColor Red; exit 1 }
+
+$headers = @($rawRows[0].PSObject.Properties.Name)
+function Find-Column([string[]]$Names) {
+    foreach ($n in $Names) {
+        $match = $headers | Where-Object { $_.Trim() -ieq $n } | Select-Object -First 1
+        if ($match) { return $match }
+    }
+    $null
+}
+$colSafe    = Find-Column @('Safe', 'SafeName', 'Safe Name')
+$colUser    = Find-Column @('UserName', 'User', 'User Name')
+$colAddress = Find-Column @('Address')
+
+$missing = @()
+if (-not $colSafe)    { $missing += 'Safe' }
+if (-not $colUser)    { $missing += 'Username' }
+if (-not $colAddress) { $missing += 'Address' }
+if ($missing) {
+    Write-Host "[ERROR] CSV is missing column(s): $($missing -join ', '). Found: $($headers -join ', ')" -ForegroundColor Red
+    exit 1
+}
+
+$rows = foreach ($r in $rawRows) {
+    [pscustomobject]@{
+        SafeName = [string]$r.$colSafe
+        UserName = [string]$r.$colUser
+        Address  = [string]$r.$colAddress
+    }
+}
+$rows = @($rows | Where-Object { $_.SafeName.Trim() -or $_.UserName.Trim() -or $_.Address.Trim() })
 
 # ---------- Password ----------
 if (-not $Credential) {
