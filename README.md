@@ -1,2 +1,2 @@
 # TheCorgiPAM
-Not using aibastion lol
+Not using aiobastion lol
